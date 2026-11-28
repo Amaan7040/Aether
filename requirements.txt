@@ -1,0 +1,9 @@
+google-adk
+google-genai
+python-dotenv
+fastapi
+uvicorn[standard]
+python-multipart
+aiosqlite
+sqlalchemy
+google-adk[db]
