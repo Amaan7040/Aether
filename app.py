@@ -1,20 +1,21 @@
 import hashlib
+import json
 import secrets
 import sqlite3
 from pathlib import Path
 from typing import Optional
 
-from fastapi import Cookie, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import Cookie, FastAPI, File, Form, HTTPException, Response, UploadFile
+from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
 import chat_service
 
-app = FastAPI(title="Nexus AI")
+app = FastAPI(title="Aether AI")
 BASE_DIR = Path(__file__).resolve().parent
 
-# --- Simple SQLite User Auth Setup ---
 USER_DB = BASE_DIR / "users.db"
+
 
 def init_user_db():
     with sqlite3.connect(USER_DB) as conn:
@@ -34,10 +35,13 @@ def init_user_db():
             )
         """)
 
+
 init_user_db()
+
 
 def hash_password(password: str) -> str:
     return hashlib.sha256(password.encode()).hexdigest()
+
 
 def get_current_user(auth_token: Optional[str] = Cookie(default=None)):
     if not auth_token:
@@ -50,19 +54,28 @@ def get_current_user(auth_token: Optional[str] = Cookie(default=None)):
         return {"user_id": row[0], "username": row[1]}
     return None
 
+
 class AuthPayload(BaseModel):
     username: str
     email: Optional[str] = ""
     password: str
 
-# --- Serve Single Page UI (Handles both / and /c/{session_id}) ---
+
+class RenameSessionPayload(BaseModel):
+    title: str
+
+
+class PinSessionPayload(BaseModel):
+    pinned: bool
+
+
 @app.get("/", response_class=HTMLResponse)
 @app.get("/c/{session_id}", response_class=HTMLResponse)
 async def serve_ui(session_id: Optional[str] = None):
     html_file = BASE_DIR / "templates" / "index.html"
     return HTMLResponse(content=html_file.read_text(encoding="utf-8"))
 
-# --- Auth Endpoints ---
+
 @app.post("/api/signup")
 async def signup(payload: AuthPayload, response: Response):
     if not payload.username or not payload.email or not payload.password:
@@ -85,6 +98,7 @@ async def signup(payload: AuthPayload, response: Response):
     response.set_cookie(key="auth_token", value=token, httponly=True, samesite="lax", max_age=86400 * 7)
     return {"user_id": user_id, "username": payload.username.strip()}
 
+
 @app.post("/api/login")
 async def login(payload: AuthPayload, response: Response):
     with sqlite3.connect(USER_DB) as conn:
@@ -105,6 +119,7 @@ async def login(payload: AuthPayload, response: Response):
     response.set_cookie(key="auth_token", value=token, httponly=True, samesite="lax", max_age=86400 * 7)
     return {"user_id": row[0], "username": row[1]}
 
+
 @app.post("/api/logout")
 async def logout(response: Response, auth_token: Optional[str] = Cookie(default=None)):
     if auth_token:
@@ -113,6 +128,7 @@ async def logout(response: Response, auth_token: Optional[str] = Cookie(default=
     response.delete_cookie("auth_token")
     return {"status": "logged_out"}
 
+
 @app.get("/api/me")
 async def me(auth_token: Optional[str] = Cookie(default=None)):
     user = get_current_user(auth_token)
@@ -120,7 +136,8 @@ async def me(auth_token: Optional[str] = Cookie(default=None)):
         raise HTTPException(status_code=401, detail="Not authenticated")
     return user
 
-# --- Chat & Session Endpoints ---
+
+# --- Session Endpoints ---
 @app.get("/api/sessions")
 async def api_list_sessions(auth_token: Optional[str] = Cookie(default=None)):
     user = get_current_user(auth_token)
@@ -128,6 +145,7 @@ async def api_list_sessions(auth_token: Optional[str] = Cookie(default=None)):
         raise HTTPException(status_code=401, detail="Unauthorized")
     sessions = await chat_service.list_sessions(user["user_id"])
     return {"sessions": sessions}
+
 
 @app.post("/api/sessions")
 async def api_create_session(auth_token: Optional[str] = Cookie(default=None)):
@@ -137,6 +155,53 @@ async def api_create_session(auth_token: Optional[str] = Cookie(default=None)):
     session_id = await chat_service.create_session(user["user_id"])
     return {"session_id": session_id}
 
+
+@app.patch("/api/sessions/{session_id}")
+async def api_rename_session(
+    session_id: str,
+    payload: RenameSessionPayload,
+    auth_token: Optional[str] = Cookie(default=None),
+):
+    user = get_current_user(auth_token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    if not payload.title or not payload.title.strip():
+        raise HTTPException(status_code=400, detail="Title cannot be empty.")
+
+    updated = await chat_service.rename_session(user["user_id"], session_id, payload.title)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return {"status": "renamed", "session_id": session_id}
+
+
+@app.patch("/api/sessions/{session_id}/pin")
+async def api_pin_session(
+    session_id: str,
+    payload: PinSessionPayload,
+    auth_token: Optional[str] = Cookie(default=None),
+):
+    user = get_current_user(auth_token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    updated = await chat_service.pin_session(user["user_id"], session_id, payload.pinned)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return {"status": "pinned" if payload.pinned else "unpinned", "session_id": session_id}
+
+
+@app.delete("/api/sessions/{session_id}")
+async def api_delete_session(session_id: str, auth_token: Optional[str] = Cookie(default=None)):
+    user = get_current_user(auth_token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    deleted = await chat_service.delete_session(user["user_id"], session_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return {"status": "deleted", "session_id": session_id}
+
+
 @app.get("/api/sessions/{session_id}/messages")
 async def api_get_messages(session_id: str, auth_token: Optional[str] = Cookie(default=None)):
     user = get_current_user(auth_token)
@@ -145,6 +210,8 @@ async def api_get_messages(session_id: str, auth_token: Optional[str] = Cookie(d
     messages = await chat_service.get_messages(user["user_id"], session_id)
     return {"messages": messages}
 
+
+# --- Chat Endpoints (Standard + SSE Streaming) ---
 @app.post("/api/chat")
 async def api_chat(
     text: str = Form(""),
@@ -178,5 +245,47 @@ async def api_chat(
         mime_type=mime_type,
         filename=filename,
     )
-
     return {"session_id": session_id, "reply": reply}
+
+
+@app.post("/api/chat/stream")
+async def api_chat_stream(
+    text: str = Form(""),
+    session_id: str = Form(""),
+    model: str = Form("gemini-3.6-flash"),
+    file: Optional[UploadFile] = File(None),
+    auth_token: Optional[str] = Cookie(default=None),
+):
+    user = get_current_user(auth_token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    if not session_id:
+        session_id = await chat_service.create_session(user["user_id"])
+
+    file_bytes = None
+    mime_type = None
+    filename = None
+
+    if file and file.filename:
+        file_bytes = await file.read()
+        mime_type = file.content_type or "application/octet-stream"
+        filename = file.filename
+
+    async def event_generator():
+        yield f"data: {json.dumps({'type': 'session', 'session_id': session_id})}\n\n"
+        try:
+            async for item in chat_service.stream_message(
+                user_id=user["user_id"],
+                session_id=session_id,
+                text=text,
+                model_name=model,
+                file_bytes=file_bytes,
+                mime_type=mime_type,
+                filename=filename,
+            ):
+                yield f"data: {json.dumps(item)}\n\n"
+        except Exception as exc:
+            yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)})}\n\n"
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
